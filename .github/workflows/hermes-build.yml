@@ -6,10 +6,6 @@ name: hermes-build
 
 on:
   workflow_dispatch:
-    inputs:
-      version_name:
-        description: "versionName to stamp (defaults to hermes-<run>)"
-        required: false
   push:
     tags:
       - "hermes-v*"
@@ -67,9 +63,10 @@ jobs:
           KEYSTORE_ALIAS: ${{ secrets.HERMES_KEYSTORE_ALIAS }}
           KEYSTORE_ALIAS_PASSWORD: ${{ secrets.HERMES_KEYSTORE_ALIAS_PASSWORD }}
           VERSION_CODE: ${{ github.run_number }}
-        run: |
-          ./gradlew :app:assembleMinimalRelease --no-daemon \
-            -Pversion="${{ inputs.version_name || format('hermes-{0}', github.run_number) }}"
+        # NOTE: versionName is set by upstream's build logic (project.version) and is
+        # cosmetic. versionCode is what Obtainium compares, and it comes from
+        # VERSION_CODE below, read by AndroidApplicationConventionPlugin.kt:53.
+        run: ./gradlew :app:assembleMinimalRelease --no-daemon
 
       - name: Verify APK (versionCode, signature, wake word assets)
         run: |
