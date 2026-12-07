@@ -1,0 +1,100 @@
+name: hermes-build
+
+# Builds the "minimal" flavor (no Firebase / Google services) with the
+# hey_hermes wake word baked into app/src/main/assets/wakeword/ and publishes
+# a signed APK as a GitHub Release. Obtainium tracks these releases.
+
+on:
+  workflow_dispatch:
+    inputs:
+      version_name:
+        description: "versionName to stamp (defaults to hermes-<run>)"
+        required: false
+  push:
+    tags:
+      - "hermes-v*"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: hermes-build-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  APK_PATH: app/build/outputs/apk/minimal/release/app-minimal-release.apk
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Fail fast if the wake word model is missing
+        run: |
+          ls -l app/src/main/assets/wakeword/ || true
+          if [ ! -f app/src/main/assets/wakeword/hey_hermes.json ]; then
+            echo "::error::app/src/main/assets/wakeword/hey_hermes.json not found — refusing to publish an APK without the custom wake word."
+            exit 1
+          fi
+
+      - name: Materialise release keystore
+        env:
+          KEYSTORE_B64: ${{ secrets.HERMES_KEYSTORE_B64 }}
+        run: |
+          if [ -z "${KEYSTORE_B64:-}" ]; then
+            echo "::error::secret HERMES_KEYSTORE_B64 is not set"
+            exit 1
+          fi
+          echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/hermes-release.keystore"
+          ls -l "$RUNNER_TEMP/hermes-release.keystore"
+
+      - name: Setup build environment
+        uses: ./.github/actions/setup-build-env
+        with:
+          mock-google-services: "true"
+          cache-encryption-key: ${{ secrets.GRADLE_ENCRYPTION_KEY }}
+
+      - name: Build minimal release
+        env:
+          KEYSTORE_PATH: ${{ runner.temp }}/hermes-release.keystore
+          KEYSTORE_PASSWORD: ${{ secrets.HERMES_KEYSTORE_PASSWORD }}
+          KEYSTORE_ALIAS: ${{ secrets.HERMES_KEYSTORE_ALIAS }}
+          KEYSTORE_ALIAS_PASSWORD: ${{ secrets.HERMES_KEYSTORE_ALIAS_PASSWORD }}
+          VERSION_CODE: ${{ github.run_number }}
+        run: |
+          ./gradlew :app:assembleMinimalRelease --no-daemon \
+            -Pversion="${{ inputs.version_name || format('hermes-{0}', github.run_number) }}"
+
+      - name: Verify APK (versionCode, signature, wake word assets)
+        run: |
+          ls -l "$APK_PATH"
+          BT="$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)"
+          echo "== badging =="
+          "$BT/aapt2" dump badging "$APK_PATH" | head -2
+          echo "== certs =="
+          "$BT/apksigner" verify --print-certs "$APK_PATH" | head -5
+          echo "== wake word assets in APK =="
+          unzip -l "$APK_PATH" | grep -i wakeword || { echo "::error::wake word assets missing from APK"; exit 1; }
+          echo "== versionCode must be >= 1 and monotonic for Obtainium =="
+          CODE="$("$BT/aapt2" dump badging "$APK_PATH" | sed -n "s/.*versionCode='\([0-9]*\)'.*/\1/p")"
+          echo "versionCode=$CODE"
+          [ "${CODE:-0}" -ge 1 ] || { echo "::error::versionCode is $CODE — Obtainium will never see an update"; exit 1; }
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          case "$TAG" in hermes-v*) ;; *) TAG="hermes-build-${GITHUB_RUN_NUMBER}" ;; esac
+          gh release create "$TAG" "$APK_PATH" \
+            --title "Hermes build ${TAG}" \
+            --notes "Home Assistant Android (minimal flavor) with the hey_hermes wake word.
+          Built from \`${{ github.sha }}\` at $(date -u +%FT%TZ).
+          versionCode ${{ github.run_number }}. Install over the previous Hermes build; uninstall the Play Store copy first." \
+            --latest
